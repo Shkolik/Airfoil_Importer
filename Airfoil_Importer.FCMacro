@@ -1,0 +1,688 @@
+# -*- coding: utf-8 -*-
+#
+#  Airfoil_Importer.FCMacro
+#
+#  Copyright 2026 Andrew Shkolik <shkolik@gmail.com>
+#
+#  This library is free software; you can redistribute it and/or
+#  modify it under the terms of the GNU Lesser General Public
+#  License as published by the Free Software Foundation; either
+#  version 2.1 of the License, or (at your option) any later version.
+#
+#  This library is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+#  Lesser General Public License for more details.
+#
+#  You should have received a copy of the GNU Lesser General Public
+#  License along with this library; if not, write to the Free Software
+#  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
+#  MA  02110-1301  USA
+#
+#
+__Title__         = "Airfoil importer"
+__Author__        = "Andrew Shkolik"
+__Version__       = "1.0.0"
+__Date__          = "2026-06-24"
+__Comment__       = "Airfoil importer macro is a tool for importing Selig-format airfoil .dat files and create smooth curves ready for use in wings modeling."
+__Web__           = "https://github.com/shkolik/airfoil_importer"
+__Icon__          = "Airfoil_Importer_UI_Files/Airfoil_Importer.png"
+__Help__          = "Run Airfoil_Importer macro, and follow the instructions in the subsequent dialog boxes."
+__Requires__      = "Freecad >= v0.21"
+__Communication__ = "https://github.com/shkolik/airfoil_importer/issues"
+__Files__         = "Airfoil_Importer_UI_Files/Airfoil_Importer.svg"
+
+"""
+Airfoil_Importer.FCMacro - Import Selig-format airfoil .dat files into FreeCAD.
+
+Opens a modal dialog to select a .dat file, configure orientation, scaling,
+and trailing-edge trimming, then creates a BSpline wire in the active document.
+"""
+
+import os
+import re
+import sys
+from typing import List, Optional, Tuple
+
+import FreeCAD
+import Part
+from PySide import QtCore, QtWidgets
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+class AirfoilError(Exception):
+    """Base exception for all airfoil import failures."""
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+# Selig .dat parser
+# ---------------------------------------------------------------------------
+
+_MIN_POINTS = 3
+_COMMENT_PREFIX = "#"
+_COORD_RE = re.compile(
+    r"""^\s*
+        (?P<x>[+\-]? (?: \d+\.?\d* | \.\d+ )(?: [eE][+\-]?\d+)? )
+        \s+
+        (?P<y>[+\-]? (?: \d+\.?\d* | \.\d+ )(?: [eE][+\-]?\d+)? )
+        \s*$""",
+    re.VERBOSE,
+)
+
+
+def parse_selig(path: str) -> Tuple[str, List["FreeCAD.Vector"]]:
+    """Parse a Selig-format .dat file at *path*."""
+    name: str | None = None
+    points: List[FreeCAD.Vector] = []
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith(_COMMENT_PREFIX):
+                    continue
+                if name is None:
+                    name = line
+                    continue
+                m = _COORD_RE.match(line)
+                if m is None:
+                    raise AirfoilError(
+                        f"Unparseable coordinate line in {path!r}:\n"
+                        f"  {raw_line.rstrip()!r}"
+                    )
+                x = float(m.group("x"))
+                y = float(m.group("y"))
+                points.append(FreeCAD.Vector(x, y, 0.0))
+    except AirfoilError:
+        raise
+    except FileNotFoundError:
+        raise AirfoilError(f"File not found: {path!r}")
+    except OSError as exc:
+        raise AirfoilError(f"Cannot read {path!r}: {exc}")
+
+    if name is None:
+        raise AirfoilError(f"{path!r} contains no airfoil name / data lines.")
+    if len(points) < _MIN_POINTS:
+        raise AirfoilError(
+            f"{path!r} has only {len(points)} coordinate(s); "
+            f"need at least {_MIN_POINTS} for a valid airfoil."
+        )
+    return name, points
+
+
+# ---------------------------------------------------------------------------
+# Point transformations
+# ---------------------------------------------------------------------------
+
+def translate_to_origin(points: List[FreeCAD.Vector]) -> List[FreeCAD.Vector]:
+    """Shift points so the minimum-X point lands at (0, 0, 0)."""
+    if not points:
+        return []
+    ref = min(points, key=lambda v: v.x)
+    dx, dy = ref.x, ref.y
+    return [FreeCAD.Vector(p.x - dx, p.y - dy, 0.0) for p in points]
+
+
+def separate_first_last(points: List[FreeCAD.Vector]) -> List[FreeCAD.Vector]:
+    """Nudge coincident first/last points apart by +-5e-4 in Y."""
+    if len(points) < 2:
+        return list(points)
+    first, last = points[0], points[-1]
+    if first.distanceToPoint(last) > 1e-3:
+        return list(points)
+    result = list(points)
+    result[0] = FreeCAD.Vector(first.x, first.y + 5e-4, 0.0)
+    result[-1] = FreeCAD.Vector(last.x, last.y - 5e-4, 0.0)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# BSpline geometry helpers
+# ---------------------------------------------------------------------------
+
+def build_bspline(points: List[FreeCAD.Vector]) -> Part.BSplineCurve:
+    """Create an open, interpolating BSpline curve through *points*."""
+    try:
+        bs = Part.BSplineCurve()
+        bs.interpolate(points, PeriodicFlag=False)
+        return bs
+    except Exception as exc:
+        raise AirfoilError(f"BSpline interpolation failed: {exc}") from exc
+
+
+def split_at_leading_edge(
+    curve: Part.BSplineCurve,
+    points: List[FreeCAD.Vector],
+) -> List[Part.Edge]:
+    """Split the BSpline at the leading edge into upper and lower edges."""
+    if not points:
+        raise AirfoilError("Cannot split: point list is empty.")
+
+    le = min(points, key=lambda v: v.x)
+    try:
+        u = curve.parameter(le)
+    except Exception:
+        u = (curve.FirstParameter + curve.LastParameter) / 2.0
+
+    try:
+        split_shapes = curve.split(u)
+    except Exception as exc:
+        raise AirfoilError(
+            f"Failed to split BSpline at parameter {u:.4f}: {exc}"
+        ) from exc
+
+    edges: List[Part.Edge] = []
+    for s in split_shapes:
+        if isinstance(s, Part.Edge):
+            edges.append(s)
+        elif hasattr(s, "Edges"):
+            edges.extend(s.Edges)
+        else:
+            try:
+                edges.append(Part.Edge(s))
+            except Exception as exc:
+                raise AirfoilError(
+                    f"Failed to convert split result to edge: {exc}"
+                ) from exc
+    return edges
+
+
+def _find_le_u(curve: Part.BSplineCurve) -> float:
+    """Ternary search for the curve parameter at the leading edge (minimum X)."""
+    a = curve.FirstParameter
+    b = curve.LastParameter
+    for _ in range(60):
+        m1 = a + (b - a) / 3.0
+        m2 = b - (b - a) / 3.0
+        if curve.value(m1).x < curve.value(m2).x:
+            b = m2
+        else:
+            a = m1
+    return (a + b) * 0.5
+
+
+def _find_u_at_x(curve: Part.BSplineCurve, x_target: float,
+                 u_lo: float, u_hi: float) -> float:
+    """Binary search for *u* in [*u_lo*, *u_hi*] where curve.value(u).x == x_target."""
+    for _ in range(60):
+        u_mid = (u_lo + u_hi) * 0.5
+        x_mid = curve.value(u_mid).x
+        if abs(x_mid - x_target) < 1e-14:
+            return u_mid
+        x_lo = curve.value(u_lo).x
+        if (x_mid - x_target) * (x_lo - x_target) > 0.0:
+            u_lo = u_mid
+        else:
+            u_hi = u_mid
+    return (u_lo + u_hi) * 0.5
+
+
+def thickness_at_x(curve: Part.BSplineCurve, x: float, u_le: float) -> float:
+    """Compute vertical airfoil thickness at X using curve-parameter bisection."""
+    u_up = _find_u_at_x(curve, x, curve.FirstParameter, u_le)
+    u_lo = _find_u_at_x(curve, x, u_le, curve.LastParameter)
+    return abs(curve.value(u_up).y - curve.value(u_lo).y)
+
+
+def find_trim_parameters(
+    edge: Part.Edge,
+    curve: Part.BSplineCurve,
+    desired_thickness: float,
+    chord_length: float,
+    original_te_gap: float,
+    le_x: float,
+    te_x: float,
+) -> Tuple[float, float, float, FreeCAD.Vector, FreeCAD.Vector]:
+    """Binary search for the trim X where final TE thickness equals *desired_thickness*."""
+    u_le = _find_le_u(curve)
+
+    required_at_te = desired_thickness * te_x / chord_length
+    if original_te_gap >= required_at_te:
+        raise AirfoilError(
+            f"Original TE gap ({original_te_gap:.6f}) is already >= required "
+            f"at TE ({required_at_te:.6f}). Cannot trim to {desired_thickness} mm."
+        )
+
+    mid_x = (le_x + te_x) * 0.5
+    mid_thick = thickness_at_x(curve, mid_x, u_le)
+    required_at_mid = desired_thickness * mid_x / chord_length
+    if mid_thick <= required_at_mid:
+        raise AirfoilError(
+            f"Desired TE thickness {desired_thickness} mm at chord "
+            f"{chord_length} mm requires gap {required_at_mid:.6f} at "
+            f"mid-chord, but airfoil only has {mid_thick:.6f}."
+        )
+
+    lo = te_x - 1e-6
+    hi = mid_x
+    for _ in range(50):
+        mid = (lo + hi) * 0.5
+        thick = thickness_at_x(curve, mid, u_le)
+        target = desired_thickness * mid / chord_length
+        if abs(thick - target) < 1e-12:
+            break
+        if thick < target:
+            lo = mid
+        else:
+            hi = mid
+
+    trim_x = (lo + hi) * 0.5
+    u_upper = _find_u_at_x(curve, trim_x, curve.FirstParameter, u_le)
+    u_lower = _find_u_at_x(curve, trim_x, u_le, curve.LastParameter)
+    upper_pt = curve.value(u_upper)
+    lower_pt = curve.value(u_lower)
+    return trim_x, u_upper, u_lower, upper_pt, lower_pt
+
+
+def make_closing_line(p1: FreeCAD.Vector, p2: FreeCAD.Vector) -> Part.Edge:
+    """Create a straight-line Part.Edge between two points."""
+    return Part.Edge(Part.LineSegment(p1, p2))
+
+
+def make_compound_in_doc(
+    shapes: List[Part.Shape],
+    label: str = "Airfoil",
+    doc: Optional[FreeCAD.Document] = None,
+) -> FreeCAD.DocumentObject:
+    """Fuse *shapes* into a wire and add it to the document."""
+    if doc is None:
+        doc = FreeCAD.ActiveDocument
+    if doc is None:
+        doc = FreeCAD.newDocument("Airfoil")
+    try:
+        wire = Part.Wire(shapes)
+        obj = Part.show(wire, label)
+        doc.recompute()
+        return obj
+    except Exception as exc:
+        raise AirfoilError(f"Failed to create wire: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Dialog
+# ---------------------------------------------------------------------------
+
+class _CollapsibleErrorBox(QtWidgets.QWidget):
+    """A collapsible panel with a >/v chevron and a styled error body."""
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self._collapsed = True
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._toggle_btn = QtWidgets.QToolButton()
+        self._toggle_btn.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self._toggle_btn.setText("Error details")
+        self._toggle_btn.setArrowType(QtCore.Qt.RightArrow)
+        self._toggle_btn.setCheckable(True)
+        self._toggle_btn.setChecked(False)
+        self._toggle_btn.clicked.connect(self._on_toggle)
+        self._toggle_btn.setStyleSheet("""
+            QToolButton {
+                border: none; background: transparent; padding: 2px;
+                font-weight: normal;
+            }
+            QToolButton:hover { font-weight: bold; }
+        """)
+        outer.addWidget(self._toggle_btn)
+
+        self._body = QtWidgets.QFrame()
+        self._body.setVisible(False)
+        self._body.setStyleSheet(
+            "QFrame { background: #fdecea; border: 1px solid #e74c3c; "
+            "border-radius: 4px; padding: 8px; }"
+        )
+        body_layout = QtWidgets.QVBoxLayout(self._body)
+        body_layout.setContentsMargins(6, 6, 6, 6)
+        self._error_label = QtWidgets.QLabel()
+        self._error_label.setWordWrap(True)
+        self._error_label.setStyleSheet("QLabel { color: #c0392b; border: none; }")
+        self._error_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        body_layout.addWidget(self._error_label)
+        outer.addWidget(self._body)
+
+    def set_error(self, message: str) -> None:
+        self._error_label.setText(message)
+        self.setVisible(True)
+        self._set_expanded(True)
+        self._resize_window()
+
+    def clear(self) -> None:
+        self.setVisible(False)
+        self._error_label.clear()
+        self._set_expanded(False)
+        self._resize_window()
+
+    def _on_toggle(self) -> None:
+        self._set_expanded(self._toggle_btn.isChecked())
+
+    def _resize_window(self) -> None:
+        QtCore.QTimer.singleShot(0, self._do_resize_window)
+
+    def _do_resize_window(self) -> None:
+        win = self.window()
+        if win:
+            win.adjustSize()
+
+    def _set_expanded(self, expanded: bool) -> None:
+        self._collapsed = not expanded
+        if expanded:
+            self._toggle_btn.setArrowType(QtCore.Qt.DownArrow)
+        else:
+            self._toggle_btn.setArrowType(QtCore.Qt.RightArrow)
+        self._toggle_btn.setChecked(expanded)
+        self._body.setVisible(expanded)
+        self._resize_window()
+
+
+class AirfoilImportDialog(QtWidgets.QDialog):
+    """Modal dialog that collects import parameters from the user."""
+
+    _DIALOG_TITLE = "Airfoil Importer"
+    _FILE_FILTER = "Selig airfoil files (*.dat);;All files (*.*)"
+    _DEFAULT_CHORD = 100.0
+    _DEFAULT_TRIM_THICKNESS = 0.5
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(self._DIALOG_TITLE)
+        self.setMinimumWidth(440)
+        self.setFixedWidth(480)
+
+        self.file_path: str = ""
+        self.orientation: str = "XY"
+        self.split: bool = False
+        self.mode: str = "Scaled"
+        self.chord_length: float = self._DEFAULT_CHORD
+        self.trim_enabled: bool = False
+        self.trim_thickness: float = self._DEFAULT_TRIM_THICKNESS
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        # --- File row ---
+        file_layout = QtWidgets.QHBoxLayout()
+        file_layout.addWidget(QtWidgets.QLabel("File:"))
+        self._file_edit = QtWidgets.QLineEdit()
+        self._file_edit.setReadOnly(True)
+        self._file_edit.setPlaceholderText("Select a .dat airfoil file...")
+        file_layout.addWidget(self._file_edit, 1)
+        browse_btn = QtWidgets.QPushButton("Browse...")
+        browse_btn.clicked.connect(self._on_browse)
+        file_layout.addWidget(browse_btn)
+        layout.addLayout(file_layout)
+
+        # --- Orientation group ---
+        orient_group = QtWidgets.QGroupBox("Orientation")
+        orient_layout = QtWidgets.QHBoxLayout(orient_group)
+        self._orient_btns = QtWidgets.QButtonGroup(self)
+        for i, label in enumerate(("XY", "XZ", "YZ")):
+            rb = QtWidgets.QRadioButton(label)
+            orient_layout.addWidget(rb)
+            self._orient_btns.addButton(rb, i)
+            if i == 0:
+                rb.setChecked(True)
+        layout.addWidget(orient_group)
+
+        # --- Split checkbox ---
+        self._split_cb = QtWidgets.QCheckBox("Split airfoil (upper / lower surfaces)")
+        layout.addWidget(self._split_cb)
+
+        # --- Mode radio ---
+        mode_group = QtWidgets.QGroupBox("Mode")
+        mode_layout = QtWidgets.QHBoxLayout(mode_group)
+        self._mode_btns = QtWidgets.QButtonGroup(self)
+        for i, label in enumerate(("Unit length", "Scaled")):
+            rb = QtWidgets.QRadioButton(label)
+            mode_layout.addWidget(rb)
+            self._mode_btns.addButton(rb, i)
+            if label == "Scaled":
+                rb.setChecked(True)
+        self._mode_btns.buttonClicked.connect(self._on_mode_changed)
+        layout.addWidget(mode_group)
+
+        # --- Scaled-mode container ---
+        self._scaled_container = QtWidgets.QWidget()
+        scaled_layout = QtWidgets.QFormLayout(self._scaled_container)
+        scaled_layout.setContentsMargins(0, 0, 0, 0)
+        scaled_layout.setSpacing(4)
+        scaled_layout.setLabelAlignment(QtCore.Qt.AlignRight)
+
+        self._chord_spin = QtWidgets.QDoubleSpinBox()
+        self._chord_spin.setRange(0.1, 1_000_000.0)
+        self._chord_spin.setValue(self._DEFAULT_CHORD)
+        self._chord_spin.setSuffix(" mm")
+        self._chord_spin.setDecimals(3)
+        self._chord_spin.setFixedWidth(120)
+        scaled_layout.addRow("Chord length:", self._chord_spin)
+
+        self._trim_cb = QtWidgets.QCheckBox("Trim trailing edge")
+        self._trim_cb.toggled.connect(self._on_trim_toggled)
+        scaled_layout.addRow(self._trim_cb)
+
+        self._thickness_spin = QtWidgets.QDoubleSpinBox()
+        self._thickness_spin.setRange(0.001, 100.0)
+        self._thickness_spin.setValue(self._DEFAULT_TRIM_THICKNESS)
+        self._thickness_spin.setSuffix(" mm")
+        self._thickness_spin.setDecimals(3)
+        self._thickness_spin.setFixedWidth(120)
+        self._thickness_spin.setEnabled(False)
+        scaled_layout.addRow("TE thickness:", self._thickness_spin)
+
+        layout.addWidget(self._scaled_container)
+
+        # --- Error region ---
+        self._error_widget = _CollapsibleErrorBox()
+        self._error_widget.setVisible(False)
+        layout.addWidget(self._error_widget)
+
+        # --- Button box ---
+        btn_box = QtWidgets.QDialogButtonBox()
+        self._import_btn = btn_box.addButton(
+            "Import", QtWidgets.QDialogButtonBox.AcceptRole
+        )
+        btn_box.addButton(QtWidgets.QDialogButtonBox.Cancel)
+        btn_box.accepted.connect(self._on_accept)
+        btn_box.rejected.connect(self.reject)
+        layout.addWidget(btn_box)
+
+    def _on_browse(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Select Airfoil File", "", self._FILE_FILTER
+        )
+        if path:
+            self._file_edit.setText(path)
+            self._hide_error()
+
+    def _on_mode_changed(self) -> None:
+        checked = self._mode_btns.checkedButton()
+        is_scaled = checked is not None and checked.text() == "Scaled"
+        self._scaled_container.setVisible(is_scaled)
+        self.adjustSize()
+
+    def _on_trim_toggled(self, checked: bool) -> None:
+        self._thickness_spin.setEnabled(checked)
+
+    def _on_accept(self) -> None:
+        path = self._file_edit.text().strip()
+        if not path:
+            self._show_error("Please select a .dat file first.")
+            return
+        if not os.path.isfile(path):
+            self._show_error(f"File not found:\n{path}")
+            return
+
+        self.file_path = path
+        checked_orient = self._orient_btns.checkedButton()
+        self.orientation = checked_orient.text() if checked_orient else "XY"
+        self.split = self._split_cb.isChecked()
+        checked_mode = self._mode_btns.checkedButton()
+        self.mode = checked_mode.text() if checked_mode else "Scaled"
+        self.chord_length = self._chord_spin.value()
+        self.trim_enabled = self._trim_cb.isChecked()
+        self.trim_thickness = self._thickness_spin.value()
+        self.accept()
+
+    def show_error(self, message: str) -> None:
+        import FreeCAD
+        FreeCAD.Console.PrintError(f"Airfoil Import Error: {message}\n")
+        self._error_widget.set_error(message)
+
+    def _show_error(self, message: str) -> None:
+        self._error_widget.set_error(message)
+
+    def _hide_error(self) -> None:
+        self._error_widget.clear()
+        self.adjustSize()
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+def run() -> None:
+    """Show the dialog and run the import pipeline on accept."""
+    dialog = AirfoilImportDialog()
+
+    while dialog.exec() == QtWidgets.QDialog.Accepted:
+        try:
+            _do_import(
+                file_path=dialog.file_path,
+                orientation=dialog.orientation,
+                split=dialog.split,
+                mode=dialog.mode,
+                chord_length=dialog.chord_length,
+                trim_enabled=dialog.trim_enabled,
+                trim_thickness=dialog.trim_thickness,
+            )
+            return
+        except AirfoilError as exc:
+            dialog.show_error(str(exc))
+
+
+def _do_import(
+    file_path: str,
+    orientation: str,
+    split: bool,
+    mode: str,
+    chord_length: float,
+    trim_enabled: bool,
+    trim_thickness: float,
+) -> None:
+    """Run the import pipeline.  Raises AirfoilError on failure."""
+    # 1. Parse
+    name, points = parse_selig(file_path)
+
+    # 2. Translate
+    points = translate_to_origin(points)
+
+    # 3. Save original TE endpoints
+    original_te_upper = points[0]
+    original_te_lower = points[-1]
+    original_te_gap = abs(original_te_upper.y - original_te_lower.y)
+    te_x = max(v.x for v in points)
+    le_x = 0.0
+
+    # 4. Nudge
+    nudged_points = separate_first_last(points)
+
+    # 5. BSpline
+    curve = build_bspline(nudged_points)
+
+    # 6. Trim / close
+    is_scaled = (mode == "Scaled")
+    do_trim = is_scaled and trim_enabled and trim_thickness > 0.0
+
+    if do_trim:
+        full_edge = curve.toShape()
+        trim_x, u_upper, u_lower, upper_pt, lower_pt = find_trim_parameters(
+            edge=full_edge, curve=curve,
+            desired_thickness=trim_thickness, chord_length=chord_length,
+            original_te_gap=original_te_gap, le_x=le_x, te_x=te_x,
+        )
+        closing_line = make_closing_line(upper_pt, lower_pt)
+
+        if split:
+            split_edges = split_at_leading_edge(curve, nudged_points)
+            if len(split_edges) >= 2:
+                upper_edge, lower_edge = split_edges[0], split_edges[1]
+                try:
+                    u_up = upper_edge.Curve.parameter(upper_pt)
+                    u_lo = lower_edge.Curve.parameter(lower_pt)
+                except Exception as exc:
+                    raise AirfoilError(
+                        f"Failed to map trim point: {exc}"
+                    ) from exc
+                upper_trimmed = Part.Edge(
+                    upper_edge.Curve.trim(u_up, upper_edge.LastParameter)
+                )
+                lower_trimmed = Part.Edge(
+                    lower_edge.Curve.trim(lower_edge.FirstParameter, u_lo)
+                )
+                edges: List[Part.Shape] = [
+                    upper_trimmed, lower_trimmed, closing_line,
+                ]
+            else:
+                edges = [Part.Edge(curve.trim(u_upper, u_lower)), closing_line]
+        else:
+            edges = [Part.Edge(curve.trim(u_upper, u_lower)), closing_line]
+
+        actual_chord = trim_x
+
+    elif original_te_gap > 1e-6:
+        if split:
+            edges = split_at_leading_edge(curve, nudged_points)
+        else:
+            edges = [curve.toShape()]
+        edges.append(make_closing_line(original_te_upper, original_te_lower))
+        actual_chord = te_x
+
+    else:
+        if split:
+            edges = split_at_leading_edge(curve, nudged_points)
+        else:
+            edges = [curve.toShape()]
+        actual_chord = te_x
+
+    # 7. Scale
+    if is_scaled:
+        sf = chord_length / actual_chord
+        for i, shp in enumerate(edges):
+            edges[i] = shp.scaled(sf)
+
+    # 8. Reorient
+    if orientation != "XY":
+        mat = FreeCAD.Matrix()
+        if orientation == "XZ":
+            # (x, y, 0) -> (x, 0, y)
+            mat.A11 = 1.0; mat.A22 = 0.0; mat.A33 = 0.0; mat.A32 = 1.0
+        elif orientation == "YZ":
+            # (x, y, 0) -> (0, x, y)
+            mat.A11 = 0.0; mat.A22 = 0.0; mat.A33 = 0.0; mat.A21 = 1.0; mat.A32 = 1.0
+        for i, shp in enumerate(edges):
+            edges[i] = shp.transformGeometry(mat)
+
+    # 9. Wire in document
+    make_compound_in_doc(edges, label=name or "Airfoil")
+    FreeCAD.Console.PrintMessage(
+        f"Airfoil {name!r} imported successfully "
+        f"({len(nudged_points)} points, {len(edges)} edge(s)).\n"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    run()
